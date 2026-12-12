@@ -22,6 +22,23 @@ import 'settings_service.dart';
 /// 会话校验结果；unavailable 表示请求失败，不能据此判定登录失效。
 enum SessionValidationResult { valid, invalid, unavailable }
 
+/// 睿思登录失败类型，具体展示文案由 UI 层负责国际化。
+enum RuisiLoginError {
+  pageUnavailable,
+  formParseFailed,
+  requestFailed,
+  captchaIncorrect,
+  credentialsIncorrect,
+  tooManyAttempts,
+}
+
+class RuisiLoginFailure {
+  const RuisiLoginFailure(this.error, {this.remainingAttempts});
+
+  final RuisiLoginError error;
+  final int? remainingAttempts;
+}
+
 /// 业务 API 服务
 ///
 /// 基于 [RuisiApi] 的底层 HTTP 能力，封装论坛业务逻辑。
@@ -116,8 +133,8 @@ class ApiService {
   /// 然后用正则从响应中提取 uid/用户名/formhash。
   /// 无需额外网络请求，不受移动端/桌面端页面结构差异影响。
   ///
-  /// 返回 (成功?, 错误信息)
-  Future<(bool, String?)> login(
+  /// 返回 (成功?, 登录失败类型)
+  Future<(bool, RuisiLoginFailure?)> login(
     String username,
     String password, {
     String? seccodeHash,
@@ -126,7 +143,9 @@ class ApiService {
     // Step 1: 获取登录页，提取 formhash 和 loginhash
     final (webpageOk, webpage) = await _api.get(Urls.loginUrl);
 
-    if (!webpageOk) return (false, '无法访问登录页面');
+    if (!webpageOk) {
+      return (false, const RuisiLoginFailure(RuisiLoginError.pageUnavailable));
+    }
 
     var document = html_parser.parse(webpage);
 
@@ -140,7 +159,7 @@ class ApiService {
         RegExp(r'loginhash=(\w+)').firstMatch(action ?? '')?.group(1) ?? '';
 
     if (formhash == null || loginhash.isEmpty) {
-      return (false, '无法解析登录表单');
+      return (false, const RuisiLoginFailure(RuisiLoginError.formParseFailed));
     }
 
     final params = <String, dynamic>{
@@ -166,7 +185,9 @@ class ApiService {
       params: params,
     );
 
-    if (!ok) return (false, '登录请求失败');
+    if (!ok) {
+      return (false, const RuisiLoginFailure(RuisiLoginError.requestFailed));
+    }
 
     // Step 3: 直接解析 POST 响应（方案 A，与 iOS 原版一致）
     // iOS 参考：LoginViewController.swift#loginClick -> loginResult
@@ -249,22 +270,26 @@ class ApiService {
       }
       return (true, null);
     } else if (body.contains('验证码填写错误')) {
-      return (false, '验证码填写错误');
+      return (false, const RuisiLoginFailure(RuisiLoginError.captchaIncorrect));
     } else if (body.contains('登录失败') && body.contains('您还可以尝试')) {
-      final errorMatch = RegExp(r'登录失败.*?</p>', dotAll: true).firstMatch(body);
-      final errorText = errorMatch?.group(0) ?? '登录失败';
-      final cleanError = errorText.replaceAll(RegExp(r'<[^>]+>'), '').trim();
-      return (false, cleanError);
-    } else if (body.contains('密码错误次数过多')) {
-      final errorMatch = RegExp(
-        r'密码错误次数过多.*?</p>',
+      final remainingMatch = RegExp(
+        r'您还可以尝试.*?(\d+)',
         dotAll: true,
       ).firstMatch(body);
-      final errorText = errorMatch?.group(0) ?? '密码错误次数过多';
-      final cleanError = errorText.replaceAll(RegExp(r'<[^>]+>'), '').trim();
-      return (false, cleanError);
+      return (
+        false,
+        RuisiLoginFailure(
+          RuisiLoginError.credentialsIncorrect,
+          remainingAttempts: int.tryParse(remainingMatch?.group(1) ?? ''),
+        ),
+      );
+    } else if (body.contains('密码错误次数过多')) {
+      return (false, const RuisiLoginFailure(RuisiLoginError.tooManyAttempts));
     } else {
-      return (false, '账号或密码错误');
+      return (
+        false,
+        const RuisiLoginFailure(RuisiLoginError.credentialsIncorrect),
+      );
     }
   }
 
